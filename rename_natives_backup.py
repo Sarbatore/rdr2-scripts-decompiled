@@ -1,12 +1,6 @@
 #!/usr/bin/env python3
 """Build a renamed backup of 1491.50 using native names from rdr_natives Lua namespaces.
 
-Workflow:
-1) Download every .lua file in https://github.com/Sarbatore/rdr_natives/tree/main/namespaces
-2) Extract non-local function names that do NOT start with N_0x/N_0X
-3) Map each wrapper to its Citizen.InvokeNative(0x...) hash
-4) Copy source folder to a backup folder and replace hash literals in .c files
-   with UPPER_SNAKE_CASE symbols derived from Lua PascalCase names
 """
 
 from __future__ import annotations
@@ -16,6 +10,7 @@ import json
 import re
 import shutil
 import sys
+import time
 from pathlib import Path
 from typing import Dict, Iterable, List, Tuple
 from urllib.error import HTTPError, URLError
@@ -27,6 +22,12 @@ FUNCTION_RE = re.compile(
     r"\b(local\s+)?function\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(",
     flags=re.IGNORECASE,
 )
+HEX_DIGITS = set("0123456789abcdefABCDEF")
+
+
+def log(message: str) -> None:
+    # Flush each line so users can see progress in real time on long runs.
+    print(message, flush=True)
 
 
 def http_get_text(url: str) -> str:
@@ -101,11 +102,20 @@ def extract_hash_mappings(lua_content: str) -> Dict[str, str]:
     return mapping
 
 
-def collect_global_named_natives() -> Tuple[Dict[str, str], List[str]]:
+def build_symbol_map(hash_to_name: Dict[str, str]) -> Dict[str, str]:
+    return {native_hash: to_c_symbol(fn_name) for native_hash, fn_name in hash_to_name.items()}
+
+
+def collect_global_named_natives(progress: bool = True) -> Tuple[Dict[str, str], List[str]]:
     hash_to_name: Dict[str, str] = {}
     conflicts: List[str] = []
 
-    for filename, url in list_lua_files():
+    lua_files = list_lua_files()
+    total = len(lua_files)
+    if progress:
+        log(f"[1/3] Downloading and parsing {total} namespace files from GitHub...")
+
+    for idx, (filename, url) in enumerate(lua_files, start=1):
         content = http_get_text(url)
         partial = extract_hash_mappings(content)
 
@@ -118,26 +128,56 @@ def collect_global_named_natives() -> Tuple[Dict[str, str], List[str]]:
                 continue
             hash_to_name[native_hash] = fn_name
 
+        if progress and (idx == total or idx % 25 == 0):
+            log(f"  - Namespaces processed: {idx}/{total}")
+
     return hash_to_name, conflicts
 
 
-def build_replacer(hash_to_name: Dict[str, str]):
-    if not hash_to_name:
-        return None, None
+def replace_hash_literals(text: str, hash_to_symbol: Dict[str, str], cache: Dict[str, str]) -> Tuple[str, int]:
+    pieces: List[str] = []
+    copy_start = 0
+    search_pos = 0
+    changed = 0
+    text_length = len(text)
 
-    ordered_hashes = sorted(hash_to_name.keys(), key=len, reverse=True)
-    prefixed_hashes = ["_" + h for h in ordered_hashes]
-    pattern = re.compile(
-        r"\b(?:" + "|".join(re.escape(h) for h in prefixed_hashes) + r")\b",
-        re.IGNORECASE,
-    )
+    while True:
+        prefix_pos = text.find("_0", search_pos)
+        if prefix_pos == -1:
+            break
 
-    def repl(match: re.Match[str]) -> str:
-        norm = normalize_hash(match.group(0)[1:])
-        fn_name = hash_to_name[norm]
-        return to_c_symbol(fn_name)
+        if prefix_pos > 0 and (text[prefix_pos - 1].isalnum() or text[prefix_pos - 1] == "_"):
+            search_pos = prefix_pos + 1
+            continue
 
-    return pattern, repl
+        if prefix_pos + 2 >= text_length or text[prefix_pos + 2] not in "xX":
+            search_pos = prefix_pos + 1
+            continue
+
+        end = prefix_pos + 3
+        while end < text_length and text[end] in HEX_DIGITS:
+            end += 1
+
+        if end == prefix_pos + 3 or (end < text_length and (text[end].isalnum() or text[end] == "_")):
+            search_pos = prefix_pos + 1
+            continue
+
+        token = text[prefix_pos:end]
+        replacement = cache.get(token)
+        if replacement is None:
+            native_hash = normalize_hash(token[1:])
+            replacement = hash_to_symbol.get(native_hash, token)
+            cache[token] = replacement
+
+        pieces.append(text[copy_start:prefix_pos])
+        pieces.append(replacement)
+        if replacement != token:
+            changed += 1
+        copy_start = end
+        search_pos = end
+
+    pieces.append(text[copy_start:])
+    return "".join(pieces), changed
 
 
 def copy_and_replace(
@@ -145,6 +185,7 @@ def copy_and_replace(
     output_dir: Path,
     hash_to_name: Dict[str, str],
     overwrite: bool,
+    progress: bool = True,
 ) -> Tuple[int, int]:
     if not source_dir.exists() or not source_dir.is_dir():
         raise FileNotFoundError(f"Source directory not found: {source_dir}")
@@ -154,26 +195,42 @@ def copy_and_replace(
             raise FileExistsError(
                 f"Output directory already exists: {output_dir}. Use --overwrite to replace it."
             )
+        if progress:
+            log(f"[2/3] Removing existing output directory: {output_dir}")
         shutil.rmtree(output_dir)
 
+    if progress:
+        log(f"[2/3] Copying source tree from {source_dir} to {output_dir}...")
     shutil.copytree(source_dir, output_dir)
 
-    pattern, repl = build_replacer(hash_to_name)
-    if not pattern:
+    if not hash_to_name:
+        return 0, 0
+
+    hash_to_symbol = build_symbol_map(hash_to_name)
+    if not hash_to_symbol:
         return 0, 0
 
     files_changed = 0
     replacements_total = 0
+    c_files = list(output_dir.rglob("*.c"))
+    total_c_files = len(c_files)
+    replacement_cache: Dict[str, str] = {}
 
-    for c_file in output_dir.rglob("*.c"):
+    if progress:
+        log(f"[3/3] Replacing native hashes in {total_c_files} .c files...")
+
+    for idx, c_file in enumerate(c_files, start=1):
         original_bytes = c_file.read_bytes()
         original_text = original_bytes.decode("latin-1")
-        updated_text, count = pattern.subn(repl, original_text)
+        updated_text, count = replace_hash_literals(original_text, hash_to_symbol, replacement_cache)
 
         if count > 0:
             c_file.write_bytes(updated_text.encode("latin-1"))
             files_changed += 1
             replacements_total += count
+
+        if progress and (idx == total_c_files or idx % 200 == 0):
+            log(f"  - .c files processed: {idx}/{total_c_files}")
 
     return files_changed, replacements_total
 
@@ -211,6 +268,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Delete output directory if it already exists",
     )
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Suppress progress logs during long-running stages",
+    )
     return parser.parse_args()
 
 
@@ -218,14 +280,17 @@ def main() -> int:
     args = parse_args()
     source_dir = Path(args.source)
     output_dir = Path(args.output) if args.output else Path(f"{source_dir.name}_backup_natives")
+    show_progress = not args.quiet
+    started_at = time.perf_counter()
 
     try:
-        hash_to_name, conflicts = collect_global_named_natives()
+        hash_to_name, conflicts = collect_global_named_natives(progress=show_progress)
         files_changed, replacements_total = copy_and_replace(
             source_dir=source_dir,
             output_dir=output_dir,
             hash_to_name=hash_to_name,
             overwrite=args.overwrite,
+            progress=show_progress,
         )
         save_mapping_report(output_dir, hash_to_name, conflicts)
     except (HTTPError, URLError) as exc:
@@ -239,6 +304,7 @@ def main() -> int:
     print(f"Backup created at: {output_dir}")
     print(f".c files updated: {files_changed}")
     print(f"Hash replacements applied: {replacements_total}")
+    print(f"Elapsed time: {time.perf_counter() - started_at:.1f}s")
 
     if conflicts:
         print(f"Conflicts encountered: {len(conflicts)}")
